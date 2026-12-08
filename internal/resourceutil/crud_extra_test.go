@@ -793,3 +793,177 @@ func TestConflictWithoutIDKeepsServerMessage(t *testing.T) {
 		t.Errorf("expected no id in the detail, got %q", detail)
 	}
 }
+
+// TestCreateOverlaysFileSourcedSingletonInHybrid pins that a config file which
+// sets a settings field does not block the database overlay agentgateway
+// supports in hybrid mode. Since v1.8 the list returns that file resource, and
+// treating it as "already exists" made the file-owned conflict unreachable.
+func TestCreateOverlaysFileSourcedSingletonInHybrid(t *testing.T) {
+	srv, c := agentgatewaytest.New(t)
+	srv.SeedFileResource(configresource.KindMCPSettings, "default", json.RawMessage(`{"statefulMode":"stateless"}`))
+
+	r := resourceutil.CRUD(newCRUDSpec(configresource.KindMCPSettings))
+	configureResource(t, r, c, "hybrid")
+
+	values := modelValues("default", nil, nil, nil)
+	var resp resource.CreateResponse
+	resp.State = emptyResponseState(t, crudTestSchema())
+	r.Create(context.Background(), resource.CreateRequest{
+		Plan:   newPlan(t, crudTestSchema(), values),
+		Config: newConfig(t, crudTestSchema(), values),
+	}, &resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error: %v", resp.Diagnostics)
+	}
+	if path := lastRequestPath(t, srv, "PUT"); path != "/api/config/resources/mcp.settings" {
+		t.Errorf("expected collection path, got %q", path)
+	}
+	list := srv.Resources(configresource.KindMCPSettings)
+	if len(list) != 2 {
+		t.Fatalf("expected the file baseline and the database overlay, got %d resources", len(list))
+	}
+}
+
+// TestCreateRefusesFileSourcedIDWhenFileIsTheStore keeps the adoption guard in
+// file mode, where the file is the store rather than a read-only baseline.
+func TestCreateRefusesFileSourcedIDWhenFileIsTheStore(t *testing.T) {
+	srv, c := agentgatewaytest.New(t)
+	srv.SetStoreMode("file")
+	srv.SeedFileResource(configresource.KindLLMProvider, "existing", json.RawMessage(`{"name":"existing"}`))
+
+	r := resourceutil.CRUD(newCRUDSpec(configresource.KindLLMProvider))
+	configureResource(t, r, c, "file")
+
+	values := modelValues("existing", nil, nil, nil)
+	var resp resource.CreateResponse
+	resp.State = emptyResponseState(t, crudTestSchema())
+	r.Create(context.Background(), resource.CreateRequest{
+		Plan:   newPlan(t, crudTestSchema(), values),
+		Config: newConfig(t, crudTestSchema(), values),
+	}, &resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected the file-mode store to refuse an existing id")
+	}
+	if detail := resp.Diagnostics.Errors()[0].Detail(); !strings.Contains(detail, "already exists outside Terraform state") {
+		t.Errorf("expected the adoption diagnostic, got %q", detail)
+	}
+	for _, req := range srv.Requests() {
+		if req.Method == "PUT" {
+			t.Errorf("Create must not write an id the file owns, saw PUT %s", req.Path)
+		}
+	}
+}
+
+// TestReadPrefersDatabaseEntryOverFileSource pins the duplicate-id list a
+// v1.8 gateway answers with: the database overlay is what Terraform state
+// follows, not the file value that precedes it.
+func TestReadPrefersDatabaseEntryOverFileSource(t *testing.T) {
+	srv, c := agentgatewaytest.New(t)
+	srv.SeedFileResource(configresource.KindLLMProvider, "p1", json.RawMessage(`{"name":"p1","type":"file"}`))
+	seeded, err := c.Create(context.Background(), configresource.KindLLMProvider, json.RawMessage(`{"name":"p1","type":"database"}`))
+	if err != nil {
+		t.Fatalf("seeding database resource: %v", err)
+	}
+
+	r := resourceutil.CRUD(newCRUDSpec(configresource.KindLLMProvider))
+	configureResource(t, r, c, "hybrid")
+
+	id := "p1"
+	rev := int64(1)
+	reqState := newState(t, crudTestSchema(), modelValues("p1", &id, &rev, nil))
+	var resp resource.ReadResponse
+	resp.State = reqState
+	r.Read(context.Background(), resource.ReadRequest{State: reqState}, &resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error: %v", resp.Diagnostics)
+	}
+	var state crudTestModel
+	if err := resp.State.Get(context.Background(), &state); err != nil {
+		t.Fatalf("reading state: %v", err)
+	}
+	if !state.ValueJSON.Equal(jsontypes.NewNormalizedValue(string(seeded.Value))) {
+		t.Errorf("expected the database value %s, got %s", seeded.Value, state.ValueJSON.ValueString())
+	}
+	if state.Revision.ValueInt64() != seeded.Revision {
+		t.Errorf("expected revision %d, got %d", seeded.Revision, state.Revision.ValueInt64())
+	}
+}
+
+// TestReadIgnoresFileEntryInHybrid pins that a state row without a database
+// overlay is gone in hybrid mode, even though the config file still defines
+// the id. Otherwise destroying the overlay would never remove it from state.
+func TestReadIgnoresFileEntryInHybrid(t *testing.T) {
+	srv, c := agentgatewaytest.New(t)
+	srv.SeedFileResource(configresource.KindLLMProvider, "p1", json.RawMessage(`{"name":"p1"}`))
+
+	r := resourceutil.CRUD(newCRUDSpec(configresource.KindLLMProvider))
+	configureResource(t, r, c, "hybrid")
+
+	id := "p1"
+	rev := int64(1)
+	reqState := newState(t, crudTestSchema(), modelValues("p1", &id, &rev, nil))
+	var resp resource.ReadResponse
+	resp.State = reqState
+	r.Read(context.Background(), resource.ReadRequest{State: reqState}, &resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error: %v", resp.Diagnostics)
+	}
+	if !resp.State.Raw.IsNull() {
+		t.Error("expected the state row to be removed when only the file defines the id")
+	}
+}
+
+// TestReadUsesFileEntryWhenFileIsTheStore keeps file mode working: there the
+// file entry is the resource itself.
+func TestReadUsesFileEntryWhenFileIsTheStore(t *testing.T) {
+	srv, c := agentgatewaytest.New(t)
+	srv.SetStoreMode("file")
+	srv.SeedFileResource(configresource.KindLLMProvider, "p1", json.RawMessage(`{"name":"p1","type":"file"}`))
+
+	r := resourceutil.CRUD(newCRUDSpec(configresource.KindLLMProvider))
+	configureResource(t, r, c, "file")
+
+	id := "p1"
+	rev := int64(1)
+	reqState := newState(t, crudTestSchema(), modelValues("p1", &id, &rev, nil))
+	var resp resource.ReadResponse
+	resp.State = reqState
+	r.Read(context.Background(), resource.ReadRequest{State: reqState}, &resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error: %v", resp.Diagnostics)
+	}
+	var state crudTestModel
+	if err := resp.State.Get(context.Background(), &state); err != nil {
+		t.Fatalf("reading state: %v", err)
+	}
+	if !strings.Contains(state.ValueJSON.ValueString(), `"file"`) {
+		t.Errorf("expected the file value, got %s", state.ValueJSON.ValueString())
+	}
+}
+
+// TestImportSingletonIgnoresFileEntryInHybrid pins that import only accepts a
+// singleton Read can resolve in hybrid mode, which excludes a file-only one.
+func TestImportSingletonIgnoresFileEntryInHybrid(t *testing.T) {
+	srv, c := agentgatewaytest.New(t)
+	srv.SeedFileResource(configresource.KindLLMSettings, "default", json.RawMessage(`{"port":8080}`))
+
+	r := resourceutil.CRUD(newCRUDSpec(configresource.KindLLMSettings))
+	configureResource(t, r, c, "hybrid")
+
+	importer := r.(resource.ResourceWithImportState)
+	var resp resource.ImportStateResponse
+	resp.State = emptyResponseState(t, crudTestSchema())
+	importer.ImportState(context.Background(), resource.ImportStateRequest{ID: "default"}, &resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected a diagnostic for a file-only singleton")
+	}
+	if detail := resp.Diagnostics.Errors()[0].Detail(); !strings.Contains(detail, "apply the resource before importing it") {
+		t.Errorf("expected the apply-first hint, got %q", detail)
+	}
+}

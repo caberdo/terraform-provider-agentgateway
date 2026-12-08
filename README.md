@@ -25,7 +25,7 @@ gateway; the provider owns no truth of its own.
 | 🎯 **The whole config surface** | LLM providers, models, virtual models and API keys, MCP targets and policies, traffic gateways, HTTP and TCP routes, UI and frontend policies, and the model-catalog overlay |
 | 🔁 **Read back, not fire-and-forget** | Every attribute is re-read from the running gateway, so state describes what the gateway stored rather than what Terraform sent |
 | 📦 **Import everywhere** | Every resource supports `terraform import`, including the `<kind>/<id>`-qualified form |
-| 🧪 **Tested against a real gateway** | The acceptance suite runs against agentgateway v1.7.0 in Docker, across the four gateway services that carry the negative paths (`hybrid`, `readonly`, `fileowned`, `filemode`), plus the version window in `.github/agentgateway-versions.txt` |
+| 🧪 **Tested against a real gateway** | The acceptance suite runs in Docker against every release in the version window (`.github/agentgateway-versions.txt`, currently v1.7.0 through v1.8.1), across the four gateway services that carry the negative paths (`hybrid`, `readonly`, `fileowned`, `filemode`) |
 | 🧭 **Honest boundaries** | `readOnly` storage fails at `Configure`, a config-file-owned field is diagnosed by name as `409 file-owned`, and every verified gap is listed under [Verified unsupported](#verified-unsupported) |
 
 ## Contents
@@ -95,12 +95,17 @@ and needs a restart to change.
 | Mode | Support |
 |---|---|
 | `hybrid` | **Recommended.** The full surface: CRUD for every kind, stable revisions and generation checks. |
-| `file` | Supported with limitations. Name-keyed kinds work, but every write rewrites `config.yaml`. The three singletons (`llm.settings`, `mcp.settings`, `modelCatalog`) are rejected because the list response omits them, and API keys are readable only when Terraform created them. |
+| `file` | Supported with limitations. Name-keyed kinds work, but every write rewrites `config.yaml`. The three singletons (`llm.settings`, `mcp.settings`, `modelCatalog`) are rejected by the provider in file mode, and API keys are readable only when Terraform created them. |
 | `readOnly` | Every write returns `403`. With the default `storage_mode_check = error` the provider fails during `Configure`, before any plan or apply touches the gateway. |
 
 Settings fields the config file owns are owned by the file, not by Terraform: the gateway answers
 `409 file-owned … cannot be updated` and the provider turns that into an actionable diagnostic
 naming the field. It never works around it.
+
+Since agentgateway v1.8 a hybrid gateway lists the resources its config file defines (`source: file`)
+next to the database resources (`source: database`). The provider follows the database entry for
+state, and only a database entry blocks a create; the file baseline stays visible to the read-only
+data sources and keeps owning the fields it sets.
 
 ## Limitations
 

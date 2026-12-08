@@ -61,7 +61,10 @@ config resource API directly; there is no upstream SDK to wrap.
 kinds:
 
 - `Kind` — the fifteen supported kinds, with `IsPolicy` and `IsSingleton`.
-- `Resource` — `{Kind, ID, Value, Revision, CreatedAt, UpdatedAt}`.
+- `Resource` — `{Kind, ID, Value, Source, Revision, CreatedAt, UpdatedAt}`.
+  `Source` is `database` or `file`; releases before v1.8 omit it, which reads as
+  `database`. A hybrid gateway's list holds both entries when the config file
+  and the database set the same id.
 - `DeriveID` — the id rules from spec §7.0: `name` for the name-keyed kinds,
   `id` else `name` for `llm.model`, the server UUID for `llm.apiKey`, `default`
   for the three singletons and the policy key for the policy kinds.
@@ -80,7 +83,10 @@ mapping; everything else is shared:
   Create, Read, Update, Delete and ImportState. It owns the timeouts, the
   file-mode singleton rejection, the pre-flight existence check, the
   create-vs-update path selection, 404 → remove from state, the conflict
-  diagnostics and the import parsing. It does **not** own the schema: each
+  diagnostics and the import parsing. The existence check counts a
+  database-sourced id only, and Read follows the database entry; a
+  file-sourced one is the config-file baseline a hybrid gateway overlays, not
+  a resource Terraform can adopt. It does **not** own the schema: each
   package declares its own `id` and `revision` attributes and model fields, and
   the harness only fills them through `SetServerMeta(id, revision)`.
 - `resourceutil.PolicySchema` / `PolicyModel` give the four policy resources
@@ -115,8 +121,14 @@ infers nothing, and validates the cross-field rules before any request is made.
 | Mode | Behaviour |
 |---|---|
 | `hybrid` | The supported mode. Full CRUD for every kind, stable revisions and generation checks. |
-| `file` | The gateway owns `config.yaml`. Name-keyed kinds work but every write rewrites the file (C25). `llm.settings`, `mcp.settings` and `modelCatalog` are rejected because the list response omits them (C24). API keys are readable only when Terraform created them. |
+| `file` | The gateway owns `config.yaml`. Name-keyed kinds work but every write rewrites the file (C25). `llm.settings`, `mcp.settings` and `modelCatalog` are rejected by the provider (C24; v1.7 omitted them from the list, later releases list the file-set fields). API keys are readable only when Terraform created them. |
 | `readOnly` | Every write returns `403 UI is configured as read-only`. `storage_mode_check = error` (the default) fails `Configure` before any write is attempted. |
+
+Since v1.8 the list of a hybrid gateway contains the file-defined resources
+(`source: file`) next to the database ones (`source: database`), including the
+settings singletons, which v1.7 omitted. The harness follows the database entry
+so state never adopts the file baseline, and a file entry alone no longer
+blocks a create.
 
 ## Error taxonomy
 

@@ -2,7 +2,9 @@
 # the declared floor, the rest is the rolling window. The acceptance workflow
 # and `make testacc-matrix` read this file as the single source of truth.
 #
-# v1.7.0 is the latest release, and also the floor: it is the first release
-# with all 15 config resource kinds (`llm.settings` arrived in v1.6.0,
-# `frontend.policy` in v1.7.0). Add the next release as a second line.
+# v1.7.0 is the floor: it is the first release with all 15 config resource
+# kinds (`llm.settings` arrived in v1.6.0, `frontend.policy` in v1.7.0).
+# v1.8.1 is the latest release.
 v1.7.0
+v1.8.0
+v1.8.1

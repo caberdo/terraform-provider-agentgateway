@@ -46,6 +46,7 @@ type RuntimeResponse struct {
 type Store struct {
 	mu            sync.RWMutex
 	resources     map[resourceKey]configresource.Resource
+	fileResources map[resourceKey]configresource.Resource
 	readOnly      bool
 	storeMode     string
 	failNext      int
@@ -57,8 +58,24 @@ type Store struct {
 // NewStore returns an empty hybrid-mode store.
 func NewStore() *Store {
 	return &Store{
-		resources: make(map[resourceKey]configresource.Resource),
-		storeMode: "hybrid",
+		resources:     make(map[resourceKey]configresource.Resource),
+		fileResources: make(map[resourceKey]configresource.Resource),
+		storeMode:     "hybrid",
+	}
+}
+
+// SeedFileResource models a resource the gateway's config file defines. Since
+// agentgateway v1.8 List returns these alongside the database resources of a
+// hybrid gateway, tagged source=file. The write paths never touch them.
+func (s *Store) SeedFileResource(kind configresource.Kind, id string, value json.RawMessage) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.fileResources[resourceKey{kind, id}] = configresource.Resource{
+		Kind:   kind,
+		ID:     id,
+		Value:  value,
+		Source: configresource.SourceFile,
 	}
 }
 
@@ -127,6 +144,7 @@ func (s *Store) Create(kind configresource.Kind, value json.RawMessage) (configr
 		Kind:      kind,
 		ID:        id,
 		Value:     value,
+		Source:    configresource.SourceDatabase,
 		Revision:  1,
 		CreatedAt: epoch,
 		UpdatedAt: epoch,
@@ -155,6 +173,7 @@ func (s *Store) Update(kind configresource.Kind, id string, value json.RawMessag
 				fmt.Sprintf("file-owned config resource cannot be updated in hybrid mode: %s/%s", kind, id)
 		}
 		existing.Value = value
+		existing.Source = configresource.SourceDatabase
 		existing.Revision++
 		existing.UpdatedAt = epoch
 		s.resources[key] = existing
@@ -165,6 +184,7 @@ func (s *Store) Update(kind configresource.Kind, id string, value json.RawMessag
 		Kind:      kind,
 		ID:        id,
 		Value:     value,
+		Source:    configresource.SourceDatabase,
 		Revision:  1,
 		CreatedAt: epoch,
 		UpdatedAt: epoch,
@@ -194,18 +214,30 @@ func (s *Store) Delete(kind configresource.Kind, id string) (int, string) {
 	return 0, ""
 }
 
-// List returns all resources of a kind sorted by id.
+// List returns the file-sourced and database resources of a kind, sorted by
+// id with the database entry first when both share one. That is the order a
+// v1.8 gateway answers in for the fields the file and the database both set.
 func (s *Store) List(kind configresource.Kind) ([]configresource.Resource, int, string) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	out := make([]configresource.Resource, 0)
+	out := make([]configresource.Resource, 0, len(s.resources)+len(s.fileResources))
+	for k, v := range s.fileResources {
+		if k.kind == kind {
+			out = append(out, v)
+		}
+	}
 	for k, v := range s.resources {
 		if k.kind == kind {
 			out = append(out, v)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ID != out[j].ID {
+			return out[i].ID < out[j].ID
+		}
+		return !out[i].Source.IsFile() && out[j].Source.IsFile()
+	})
 	return out, 0, ""
 }
 
