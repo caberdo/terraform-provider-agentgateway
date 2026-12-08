@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/caberdo/terraform-provider-agentgateway/internal/client"
+	"github.com/caberdo/terraform-provider-agentgateway/internal/configresource"
 )
 
 // RecordedRequest captures one HTTP request received by the fake server.
@@ -55,6 +56,18 @@ func (s *Server) SetStoreMode(mode string) {
 // FailNextWrites causes the next n write operations to respond with status.
 func (s *Server) FailNextWrites(n, status int) {
 	s.store.FailNextWrites(n, status)
+}
+
+// SeedFileResource models a resource the gateway's config file defines; see
+// Store.SeedFileResource.
+func (s *Server) SeedFileResource(kind configresource.Kind, id string, value json.RawMessage) {
+	s.store.SeedFileResource(kind, id, value)
+}
+
+// Resources returns the resources of a kind the store currently answers with.
+func (s *Server) Resources(kind configresource.Kind) []configresource.Resource {
+	list, _, _ := s.store.List(kind)
+	return list
 }
 
 // Requests returns a copy of every HTTP request received so far.

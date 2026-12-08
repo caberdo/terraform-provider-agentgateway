@@ -418,3 +418,35 @@ func TestNewValidatesConfig(t *testing.T) {
 		t.Fatal("expected error for invalid BaseURL")
 	}
 }
+
+// TestEnvelopeParsesSource pins the source agentgateway v1.8 adds to every
+// listed resource, and the older releases that omitted it.
+func TestEnvelopeParsesSource(t *testing.T) {
+	t.Parallel()
+
+	item := `{"kind":"mcp.settings","id":"default","value":{"statefulMode":"stateless"},"source":"file"}`
+	c := newFixedEnvelopeClient(t, http.MethodGet, "/api/config/resources/mcp.settings", `{"resources":[`+item+`]}`)
+
+	list, err := c.List(context.Background(), configresource.KindMCPSettings)
+	if err != nil {
+		t.Fatalf("list failed: %v", err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("expected 1 resource, got %d", len(list))
+	}
+	if list[0].Source != configresource.SourceFile {
+		t.Errorf("expected source %q, got %q", configresource.SourceFile, list[0].Source)
+	}
+
+	// An older gateway omits the field; that must keep working as a
+	// database-backed resource rather than being read as "file".
+	legacy := newFixedEnvelopeClient(t, http.MethodGet, "/api/config/resources/mcp.settings",
+		`{"resources":[{"kind":"mcp.settings","id":"default","value":{}}]}`)
+	list, err = legacy.List(context.Background(), configresource.KindMCPSettings)
+	if err != nil {
+		t.Fatalf("list failed: %v", err)
+	}
+	if list[0].Source != "" || list[0].Source.IsFile() {
+		t.Errorf("expected an omitted source to mean database, got %q", list[0].Source)
+	}
+}

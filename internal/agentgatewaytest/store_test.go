@@ -162,3 +162,30 @@ func TestStoreRuntimeReflectsStoreMode(t *testing.T) {
 		t.Fatalf("expected file mode, got %q", rt.UI.ConfigStoreMode)
 	}
 }
+
+// TestStoreListIncludesFileAndDatabaseSources pins the v1.8 list shape: the
+// file baseline and the database overlay share an id, and the database entry
+// comes first so a consumer that does not read source still sees the overlay.
+func TestStoreListIncludesFileAndDatabaseSources(t *testing.T) {
+	t.Parallel()
+
+	s := NewStore()
+	s.SeedFileResource(configresource.KindMCPSettings, "default", []byte(`{"statefulMode":"stateless"}`))
+	if _, status, msg := s.Create(configresource.KindMCPSettings, []byte(`{"port":8080}`)); status != 0 {
+		t.Fatalf("create failed %d: %s", status, msg)
+	}
+
+	list, status, msg := s.List(configresource.KindMCPSettings)
+	if status != 0 {
+		t.Fatalf("list failed %d: %s", status, msg)
+	}
+	if len(list) != 2 {
+		t.Fatalf("expected 2 resources, got %d", len(list))
+	}
+	if list[0].Source != configresource.SourceDatabase || list[1].Source != configresource.SourceFile {
+		t.Errorf("expected database first, then file; got %q then %q", list[0].Source, list[1].Source)
+	}
+	if list[0].ID != "default" || list[1].ID != "default" {
+		t.Errorf("expected both entries to share id default, got %q and %q", list[0].ID, list[1].ID)
+	}
+}

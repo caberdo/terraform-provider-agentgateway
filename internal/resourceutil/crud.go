@@ -131,13 +131,14 @@ func (r *kindResource) Create(ctx context.Context, req resource.CreateRequest, r
 			return
 		}
 		for _, res := range list {
-			if res.ID == id {
-				resp.Diagnostics.AddError(
-					fmt.Sprintf("%s already exists", r.spec.TypeName),
-					fmt.Sprintf("%s/%s already exists outside Terraform state; import it with terraform import <address> %s/%s", r.spec.Kind, id, r.spec.Kind, id),
-				)
-				return
+			if res.ID != id || !r.stored(res) {
+				continue
 			}
+			resp.Diagnostics.AddError(
+				fmt.Sprintf("%s already exists", r.spec.TypeName),
+				fmt.Sprintf("%s/%s already exists outside Terraform state; import it with terraform import <address> %s/%s", r.spec.Kind, id, r.spec.Kind, id),
+			)
+			return
 		}
 	}
 
@@ -198,22 +199,20 @@ func (r *kindResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 		return
 	}
 
-	for _, res := range list {
-		if res.ID != id {
-			continue
-		}
-		model := r.spec.New()
-		if diags := req.State.Get(ctx, model); diags.HasError() {
-			resp.Diagnostics.Append(diags...)
-			return
-		}
-		model.SetValue(ctx, res.Value, &resp.Diagnostics)
-		model.SetServerMeta(res.ID, res.Revision)
-		resp.Diagnostics.Append(resp.State.Set(ctx, model)...)
+	res, ok := lookupStored(list, id, r.data.StoreMode)
+	if !ok {
+		resp.State.RemoveResource(ctx)
 		return
 	}
 
-	resp.State.RemoveResource(ctx)
+	model := r.spec.New()
+	if diags := req.State.Get(ctx, model); diags.HasError() {
+		resp.Diagnostics.Append(diags...)
+		return
+	}
+	model.SetValue(ctx, res.Value, &resp.Diagnostics)
+	model.SetServerMeta(res.ID, res.Revision)
+	resp.Diagnostics.Append(resp.State.Set(ctx, model)...)
 }
 
 // Update writes changes to the server, storing the returned id to support
@@ -324,14 +323,7 @@ func (r *kindResource) ImportState(ctx context.Context, req resource.ImportState
 			r.addClientError(&resp.Diagnostics, err, "import", id)
 			return
 		}
-		found := false
-		for _, res := range list {
-			if res.ID == id {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if _, found := lookupStored(list, id, r.data.StoreMode); !found {
 			resp.Diagnostics.AddError(
 				r.errTitle("import"),
 				fmt.Sprintf("%s/%s does not exist yet; singletons only exist after their first apply, so apply the resource before importing it", r.spec.Kind, id),
@@ -345,9 +337,47 @@ func (r *kindResource) ImportState(ctx context.Context, req resource.ImportState
 	resp.Diagnostics.Append(resp.State.Set(ctx, model)...)
 }
 
-// checkStoreMode rejects a kind the gateway cannot read back in the current
-// storage mode. In file mode the list omits singletons (C24), so letting the
-// operation through would silently drop the resource from state.
+// stored reports whether res is owned by the resource store, as opposed to
+// only by the gateway's config file. In hybrid mode the file is the read-only
+// baseline and Terraform manages the database overlay, so a file-sourced
+// resource does not block a create: the gateway layers the write over the file
+// or answers with the file-owned conflict. In file mode, and while the storage
+// mode is unknown, the file is the store and every entry counts.
+func (r *kindResource) stored(res configresource.Resource) bool {
+	return r.data.StoreMode != "hybrid" || !res.Source.IsFile()
+}
+
+// lookupStored returns the entry Read and ImportState should use for id. A
+// database entry wins over a file entry: since agentgateway v1.8 the list
+// contains both for a hybrid resource the database overlays, and Terraform
+// state follows the database. A file entry is used only when the file is the
+// store (file mode, readOnly or an unknown mode); in hybrid it is the baseline
+// Terraform does not own, so a state row without a database entry is gone.
+func lookupStored(list []configresource.Resource, id, storeMode string) (configresource.Resource, bool) {
+	var file *configresource.Resource
+	for i := range list {
+		res := list[i]
+		if res.ID != id {
+			continue
+		}
+		if !res.Source.IsFile() {
+			return res, true
+		}
+		if file == nil {
+			file = &list[i]
+		}
+	}
+	if file != nil && storeMode != "hybrid" {
+		return *file, true
+	}
+	return configresource.Resource{}, false
+}
+
+// checkStoreMode rejects a kind the provider cannot manage in the current
+// storage mode. File mode is rejected up front instead of depending on what a
+// given gateway release lists: v1.7 omitted the three singletons entirely
+// (C24), and the provider keeps that boundary even though later releases list
+// the file-set fields.
 func (r *kindResource) checkStoreMode(diags *diag.Diagnostics) bool {
 	if r.data.StoreMode == "file" && r.spec.Kind.IsSingleton() {
 		diags.AddError(
